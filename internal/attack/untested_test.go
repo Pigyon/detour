@@ -22,6 +22,9 @@ import (
 // handler can tell the plain baseline request from a payload.
 const baselineValue = "https://allowed.lab/"
 
+// sourcePath is the endpoint those sources sit on.
+const sourcePath = "/go"
+
 // countingEngine builds an engine against handler, counting every request it gets.
 func countingEngine(t *testing.T, handler http.HandlerFunc) (*attack.Engine, *httptest.Server, *atomic.Int64) {
 	t.Helper()
@@ -43,7 +46,7 @@ func countingEngine(t *testing.T, handler http.HandlerFunc) (*attack.Engine, *ht
 
 // isBaseline reports whether r is the plain request a source starts with.
 func isBaseline(r *http.Request) bool {
-	return r.URL.Path == "/go" && r.URL.Query().Get("url") == baselineValue &&
+	return r.URL.Path == sourcePath && r.URL.Query().Get("url") == baselineValue &&
 		r.Header.Get("X-Forwarded-Host") == ""
 }
 

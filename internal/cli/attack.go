@@ -370,6 +370,8 @@ func writeAttackOutput(
 		}
 	}
 
+	reportVerdicts(cmd, cov)
+
 	if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "%d findings\n", len(findings)); err != nil {
 		return err
 	}
@@ -389,7 +391,25 @@ func writeAttackOutput(
 		return err
 	}
 
-	return report.WriteUntested(outDir, untestedFrom(cov))
+	if err := report.WriteUntested(outDir, untestedFrom(cov)); err != nil {
+		return err
+	}
+
+	return report.WriteHosts(outDir, cov.Hosts)
+}
+
+// reportVerdicts says, host by host, whether the count of findings that
+// follows means anything.
+func reportVerdicts(cmd *cobra.Command, c attack.Coverage) {
+	if c.Sources > 0 && len(c.Hosts) == 0 {
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "verdict: untested, every url is out of scope")
+
+		return
+	}
+
+	for _, h := range c.Hosts {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "verdict: %s %s (%s)\n", h.Host, h.Verdict, report.HostSummary(h))
+	}
 }
 
 // reportDiff says what changed since a previous run into the same --out,

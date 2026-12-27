@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nedlir/detour/internal/cli"
@@ -104,4 +105,49 @@ func TestAttackCommandReportsAuthWalls(t *testing.T) {
 
 	_, err := os.Stat(filepath.Join(dir, "untested.json"))
 	assert.True(t, os.IsNotExist(err))
+}
+
+// TestAttackCommandPrintsAVerdictPerHost is the run that used to end in a bare
+// "0 findings" for a blocked host and a clean one alike.
+func TestAttackCommandPrintsAVerdictPerHost(t *testing.T) {
+	t.Parallel()
+
+	open := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(open.Close)
+
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("<H1>Access Denied</H1> Reference&#32;&#35;18&#46;5f1d2017"))
+	}))
+	t.Cleanup(blocked.Close)
+
+	stderr, dir := runAttack(t, open.URL+"/go?url=/\n"+blocked.URL+"/go?url=/\n")
+
+	openHost := strings.TrimPrefix(open.URL, "http://")
+	blockedHost := strings.TrimPrefix(blocked.URL, "http://")
+
+	assert.Contains(t, stderr, "verdict: "+openHost+" tested (1 of 1 urls attacked, 1 parameters)\n")
+	assert.Contains(t, stderr, "verdict: "+blockedHost+" untested (0 of 1 urls attacked, 0 parameters, 1 urls blocked)\n")
+	assert.Contains(t, stderr, "akamai 1")
+	assert.Contains(t, stderr, "0 findings\n")
+
+	raw, err := os.ReadFile(filepath.Join(dir, "REPORT.md")) //nolint:gosec // G304: dir is t.TempDir output.
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), "**untested**: `"+blockedHost+"`")
+	assert.FileExists(t, filepath.Join(dir, "hosts.json"))
+}
+
+// TestAttackCommandSaysWhenEverythingIsOutOfScope covers a scope file that
+// matches none of the urls: nothing was sent, so nothing can be clean.
+func TestAttackCommandSaysWhenEverythingIsOutOfScope(t *testing.T) {
+	t.Parallel()
+
+	scopeFile := filepath.Join(t.TempDir(), "scope.txt")
+	require.NoError(t, os.WriteFile(scopeFile, []byte("in-scope.test\n"), 0o600))
+
+	stderr, _ := runAttack(t, "https://elsewhere.test/go?url=/\n", "--scope-file", scopeFile)
+
+	assert.Contains(t, stderr, "verdict: untested, every url is out of scope\n")
 }

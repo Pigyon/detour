@@ -210,19 +210,25 @@ func (e *Engine) baseline(ctx context.Context, raw string) baselineResult {
 
 	if vendor, blocked := blockVendor(resp, body); blocked {
 		e.noteBlocked(raw, resp.StatusCode, vendor)
+		e.noteSource(raw, sourceBlocked)
 
 		return baselineResult{reachable: true, untested: true}
 	}
 
 	if wall, walled := authWall(raw, resp); walled && !e.attackAuthWalls {
 		e.noteAuthWall(wall)
+		e.noteSource(raw, sourceNeedsSession)
 
 		return baselineResult{reachable: true, untested: true}
 	}
 
 	redirector := len(destValues(resp, body)) > 0
 
-	e.recordBaseline(raw, redirector)
+	// A 403 is not remembered. A resumed run has to see whether the endpoint
+	// still forbids everyone before it can call the host tested.
+	if resp.StatusCode != http.StatusForbidden {
+		e.recordBaseline(raw, redirector)
+	}
 
 	return baselineResult{reachable: true, redirector: redirector}
 }
@@ -349,17 +355,22 @@ type Coverage struct {
 	// that only ever reports confirmed bypasses leaves this entirely
 	// invisible, which looks identical to no envelope having been there.
 	OpaqueEnvelopes []string
+	// Hosts is the verdict on every in-scope host the run was given, the
+	// least tested first.
+	Hosts []model.HostCoverage
 }
 
 // Engine probes candidates with the built-in payload set.
 type Engine struct {
-	client       *client.Client
-	canary       string
-	keyword      string
-	payloads     []payload.Payload
-	concurrency  int
-	coverage     Coverage
-	coverageMu   sync.Mutex
+	client      *client.Client
+	canary      string
+	keyword     string
+	payloads    []payload.Payload
+	concurrency int
+	coverage    Coverage
+	coverageMu  sync.Mutex
+	// hosts tallies coverage per host, guarded by coverageMu.
+	hosts        map[string]*model.HostCoverage
 	checkpoint   *checkpoint.Store
 	chainTargets []ChainTarget
 	trustedHosts []string
@@ -411,7 +422,10 @@ func (e *Engine) Coverage() Coverage {
 	e.coverageMu.Lock()
 	defer e.coverageMu.Unlock()
 
-	return e.coverage
+	cov := e.coverage
+	cov.Hosts = e.hostCoverage()
+
+	return cov
 }
 
 func (e *Engine) noteCoverage(reachable, redirector bool, params int, source string) {
@@ -430,6 +444,11 @@ func (e *Engine) noteCoverage(reachable, redirector bool, params int, source str
 	}
 
 	e.coverage.Params += params
+}
+
+// noteParams adds the parameters attacked on one source to its host.
+func (e *Engine) noteParams(raw string, params int) {
+	e.updateHost(raw, func(h *model.HostCoverage) { h.Params += params })
 }
 
 func (e *Engine) noteBlocked(raw string, status int, vendor string) {
@@ -564,6 +583,8 @@ func (e *Engine) Run(ctx context.Context, sources []string) ([]model.Finding, er
 		findings = []model.Finding{}
 	)
 
+	e.startCoverage(sources)
+
 	err := pool.Run(ctx, e.concurrency, sources, func(ctx context.Context, raw string) error {
 		slog.Debug("attacking source", "url", raw)
 
@@ -610,7 +631,13 @@ func stopped(err error) bool {
 
 func (e *Engine) attackOne(ctx context.Context, raw string) ([]model.Finding, error) {
 	if payload.HasKeyword(raw, e.keyword) {
-		return e.attackKeyword(ctx, raw)
+		hits, err := e.attackKeyword(ctx, raw)
+		if err == nil {
+			e.noteParams(raw, 1)
+			e.noteSource(raw, sourceAttacked)
+		}
+
+		return hits, err
 	}
 
 	parsed, err := url.Parse(raw)
@@ -634,6 +661,11 @@ func (e *Engine) attackOne(ctx context.Context, raw string) ([]model.Finding, er
 		slog.Debug("source did not answer, skipping its payloads", "url", raw)
 		e.noteCoverage(false, false, 0, raw)
 
+		// A run that was stopped did not learn whether the source answers.
+		if ctx.Err() == nil {
+			e.noteSource(raw, sourceUnanswered)
+		}
+
 		return nil, nil
 	}
 
@@ -649,7 +681,9 @@ func (e *Engine) attackOne(ctx context.Context, raw string) ([]model.Finding, er
 
 	redirector := base.redirector
 
-	e.noteCoverage(true, redirector, len(targetParamsOn(parsed.Query(), redirector)), raw)
+	params := len(targetParamsOn(parsed.Query(), redirector))
+	e.noteCoverage(true, redirector, params, raw)
+	e.noteParams(raw, params)
 
 	hits, err := e.attackBlobs(ctx, raw)
 	if err != nil {
@@ -678,6 +712,8 @@ func (e *Engine) attackOne(ctx context.Context, raw string) ([]model.Finding, er
 	// The chained class is what is left when the direct route is refused, so
 	// it runs last and only where nothing else got through.
 	hits = append(hits, e.attackChain(ctx, parsed, crackedParams(hits))...)
+
+	e.noteSource(raw, sourceAttacked)
 
 	return hits, nil
 }
@@ -928,6 +964,7 @@ func (e *Engine) confirm(ctx context.Context, pr probe) (model.Finding, bool, er
 	// result both is how a resumed run reported nothing at all.
 	if e.checkpoint != nil && e.checkpoint.Seen(pr.source, attempt, technique) {
 		recovered, ok := e.checkpoint.Recover(pr.source, attempt, technique)
+		e.noteRecovered(pr.source, pr.probed, ok)
 
 		return recovered, ok, nil
 	}
@@ -1057,6 +1094,8 @@ func (e *Engine) readDest(ctx context.Context, raw string, extra http.Header, ca
 
 	resp, err := e.client.Do(ctx, req)
 	if err != nil {
+		e.noteProbe(raw, probeUnanswered)
+
 		return resolve.Pair{}, dest{}, 0, errUnanswered
 	}
 
@@ -1065,6 +1104,8 @@ func (e *Engine) readDest(ctx context.Context, raw string, extra http.Header, ca
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyScan))
 
 	if pair, found, ok := pickCanaryDest(raw, destValues(resp, body), canary); ok {
+		e.noteProbe(raw, probeAnswered)
+
 		return pair, found, resp.StatusCode, nil
 	}
 
@@ -1072,6 +1113,7 @@ func (e *Engine) readDest(ctx context.Context, raw string, extra http.Header, ca
 	// a miss made a blocked payload a permanent "not vulnerable".
 	if vendor, refused := e.refusedBy(raw, resp, body); refused {
 		e.noteBlocked(raw, resp.StatusCode, vendor)
+		e.noteProbe(raw, probeRefused)
 
 		return resolve.Pair{}, dest{}, resp.StatusCode, errBlocked
 	}
@@ -1079,8 +1121,12 @@ func (e *Engine) readDest(ctx context.Context, raw string, extra http.Header, ca
 	// A body that did not finish arriving cannot prove a destination is
 	// absent. What it proves is that this attempt is worth making again.
 	if readErr != nil {
+		e.noteProbe(raw, probeUnanswered)
+
 		return resolve.Pair{}, dest{}, resp.StatusCode, errUnanswered
 	}
+
+	e.noteMiss(raw, resp.StatusCode)
 
 	return resolve.Pair{}, dest{}, resp.StatusCode, nil
 }

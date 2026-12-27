@@ -94,6 +94,14 @@ carry the source's own parameter) is not attacked anonymously; it is reported
 as needing a session, and `--attack-auth-walls` attacks it anyway. The run
 summary counts both, and `--out` writes them to `untested.json`.
 
+**Every host gets a verdict.** Before the count of findings, a run prints one
+line per host: `tested` (every URL attacked, every payload answered), `partly
+tested`, or `untested` (no payload was answered by the application), with the
+reason: blocked, needs a session, did not answer, or cut off by the budget. The
+same verdicts go to `hosts.json` and to the end of `REPORT.md`. Zero findings
+means clean only on a `tested` host, and only for the URLs and parameters the
+run was given.
+
 **Browser TLS impersonation.** A WAF like Akamai or Cloudflare fingerprints the
 TLS handshake, and Go's default handshake is an instant tell. `--tls-impersonate
 chrome` (or `firefox`) replays that browser's TLS ClientHello and the headers to
