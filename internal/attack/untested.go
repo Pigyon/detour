@@ -2,6 +2,7 @@ package attack
 
 import (
 	"errors"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -61,12 +62,16 @@ var blockSignatures = []blockSignature{
 // Only refusals qualify. A 2xx or 3xx that happens to mention a vendor is the
 // application answering, and a 5xx without a signature is the application
 // failing, which the retry path already handles.
+//
+// The body is matched after decoding character references. Akamai writes its
+// page as "Reference&#32;&#35;18&#46;...", so the raw text never contains the
+// "reference #" a browser shows.
 func blockVendor(resp *http.Response, body []byte) (string, bool) {
 	if resp == nil || resp.StatusCode < http.StatusBadRequest {
 		return "", false
 	}
 
-	lowered := strings.ToLower(string(body))
+	lowered := strings.ToLower(html.UnescapeString(string(body)))
 
 	for _, sig := range blockSignatures {
 		if sig.matches(resp, lowered) {

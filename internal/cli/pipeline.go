@@ -28,6 +28,9 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// errNothingToAttack ends a run whose harvest left no injection point.
+var errNothingToAttack = errors.New("nothing to attack: no injection points survived selection")
+
 const (
 	dirPerm  = 0o750
 	filePerm = 0o600
@@ -42,9 +45,9 @@ const (
 // runPipeline is the end-to-end path: surface, harvest, select, attack, and
 // optionally confirm. It is what `detour https://target.com` does.
 //
-// Each stage narrows the one before it. The point of the ordering is that the
-// attack engine, which is the only stage that spends requests on payloads,
-// sees a small ranked list rather than an archive dump.
+// The attack runs twice around the crawl. What the archives already know is
+// attacked first, because crawling a site is what gets a scanner blocked, and a
+// host that blocks after the crawl has cost every payload meant for it.
 // runPipelineTargets runs the whole pipeline once per target. A program whose
 // scope spans several apex domains (a web host, an API host, a separate brand
 // domain) needs one run each, since surface enumeration only expands the one
@@ -131,6 +134,11 @@ func runPipeline(cmd *cobra.Command, target string, flags *reconFlags, headless 
 		return err
 	}
 
+	budget, err := newAttackBudget(cfg)
+	if err != nil {
+		return err
+	}
+
 	if err := report.Prepare(flags.outDir); err != nil {
 		return err
 	}
@@ -157,26 +165,24 @@ func runPipeline(cmd *cobra.Command, target string, flags *reconFlags, headless 
 
 	c.WatchAuth(ctx, stop)
 
-	urls := pipelineURLs(cmd, cfg, c, target, flags, headless)
-	if len(urls) == 0 {
-		return errors.New("nothing to attack: no injection points survived selection")
-	}
+	found := newDiscovery(cmd, cfg, c, target, flags)
+	urls := found.fromArchives(ctx)
 
 	// --passive says detour never touches the target, and the attack engine is
 	// the stage that spends requests on payloads. Running it anyway made the
 	// flag a lie, which matters most to the operator who set it because their
 	// testing window had closed.
 	if flags.passive {
+		warnHarvest(cmd, found.harvested)
+
+		if len(urls) == 0 {
+			return errNothingToAttack
+		}
+
 		return writeAttackOutput(cmd, passiveFindings(cmd, urls, flags), allow, flags.outDir, attack.Coverage{})
 	}
 
-	// The js stage runs first. It is the only stage that can read what a
-	// validator trusts, and running it after the attack meant the answer
-	// arrived too late for the payloads that needed it.
-	clientSide, allowed := jsFindings(cmd, c, urls, flags)
-
 	eng := attack.New(c, cfg.Destination(), flags.keyword, cfg.Concurrency, nil)
-	eng.SetTrustedHosts(allowed)
 	eng.SetAttackAuthWalls(cfg.AttackAuthWalls)
 
 	// A full pipeline run defaults to resumable rather than requiring the
@@ -196,28 +202,22 @@ func runPipeline(cmd *cobra.Command, target string, flags *reconFlags, headless 
 
 	defer closer()
 
-	// A redirector that only accepts its own host is completed by another
-	// redirector on that host, and selection has already found which
-	// endpoints those are.
-	eng.SetChainTargets(attack.ChainTargetsFrom(urls))
+	passes := &attackPasses{cmd: cmd, eng: eng, budget: budget, found: found, headless: headless}
 
-	findings, err := runEngineWithBudgets(ctx, cmd, eng, urls, cfg)
-	if err != nil && !noteStopped(cmd, err) {
+	result, err := passes.run(ctx, urls)
+	if err != nil {
 		return err
 	}
 
-	reportCoverage(cmd, eng.Coverage())
+	reportCoverage(cmd, result.coverage)
 
-	// The client-side class is only reachable through the js stage: without it
-	// a run produces no OR-C01 or OR-C02 candidate, and the browser stage only
-	// promotes candidates that already exist.
-	findings = append(findings, clientSide...)
-	findings = append(findings, maybeNuclei(cmd, cfg, urls, flags.nuclei)...)
+	findings := result.findings
+	findings = append(findings, maybeNuclei(cmd, cfg, result.urls, flags.nuclei)...)
 
 	findings = maybeConfirm(cmd, cfg, findings, headless, flags.outDir)
 	findings = maybeEscalate(findings, flags.escalate)
 
-	return writeAttackOutput(cmd, findings, allow, flags.outDir, eng.Coverage())
+	return writeAttackOutput(cmd, findings, allow, flags.outDir, result.coverage)
 }
 
 // passiveFindings reports what a run can know without sending the target a
@@ -340,75 +340,6 @@ func withoutQuery(raw string) string {
 	parsed.Fragment = ""
 
 	return parsed.String()
-}
-
-// pipelineURLs runs everything up to the attack: surface to seed hosts,
-// harvest to collect, select to rank, and optionally deep discovery.
-func pipelineURLs(
-	cmd *cobra.Command,
-	cfg config.Config,
-	c *client.Client,
-	target string,
-	flags *reconFlags,
-	headless bool,
-) []string {
-	domain, _ := splitTarget(target)
-	raw := []string{}
-
-	// Surface only helps when the target is a domain rather than one URL, and
-	// it is the stage most likely to be unavailable, so its failure is a
-	// warning rather than the end of the run.
-	if !strings.Contains(target, "://") {
-		raw = append(raw, surfaceOrigins(cmd, cfg, domain, flags)...)
-	}
-
-	harvested := harvestFor(cmd.Context(), cfg, c, target, flags)
-	raw = append(raw, harvested.URLs...)
-
-	for _, msg := range harvested.Errors {
-		slog.Debug("harvest source failed", "reason", msg)
-	}
-
-	warnHarvest(cmd, harvested)
-
-	_, base := splitTarget(target)
-	raw = append(raw, base)
-
-	// With the browser on, a crawl of the target discovers the runtime URLs a
-	// single-page app builds in JavaScript: nav routes and XHR or fetch calls
-	// that never appear in the server HTML the harvest reads. They flow through
-	// the same selection as every other harvested URL.
-	if headless {
-		raw = append(raw, crawlDiscover(cmd, cfg, []string{base})...)
-	}
-
-	// Archives answer with whatever they have indexed, and for some targets
-	// most of it belongs to somebody else. Without this filter a run attacks
-	// third parties, which is the one mistake that ends a bounty account.
-	raw = onTarget(raw, domain)
-
-	selected := selectFrom(raw, flags.vendorOnly)
-
-	urls := make([]string, 0, len(selected)+1)
-	for _, entry := range selected {
-		urls = append(urls, entry.URL)
-	}
-
-	// A target named on the command line is always attacked, even when
-	// selection would not have picked it. The operator asked for it by name,
-	// and selection exists to rank a harvest, not to overrule a request.
-	urls = appendTarget(urls, base, flags.vendorOnly)
-
-	if flags.deep {
-		urls = append(urls, deepDiscover(cmd.Context(), c, raw, selected)...)
-	}
-
-	writePipelineArtifacts(flags.outDir, harvested.URLs, selected)
-
-	_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-		"harvested %d urls, selected %d injection points\n", len(harvested.URLs), len(urls))
-
-	return urls
 }
 
 // onTarget keeps only the URLs that belong to the target's own domain.

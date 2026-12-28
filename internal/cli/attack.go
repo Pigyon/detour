@@ -146,8 +146,8 @@ func runAttack(cmd *cobra.Command, source string, opts attackOptions) error {
 
 	defer closer()
 
-	findings, err := runEngineWithBudgets(ctx, cmd, eng, urls, cfg)
-	if err != nil && !noteStopped(cmd, err) {
+	findings, err := attackWithinBudget(ctx, cmd, eng, urls, cfg)
+	if err != nil {
 		return err
 	}
 
@@ -158,63 +158,6 @@ func runAttack(cmd *cobra.Command, source string, opts attackOptions) error {
 	findings = maybeEscalate(findings, opts.escalate)
 
 	return writeAttackOutput(cmd, findings, allow, opts.outDir, eng.Coverage())
-}
-
-// runEngineWithBudgets runs the attack engine, honoring --budget-expand: each
-// time a round's budget cuts the run short it resumes under the next budget
-// (the checkpoint re-emits what was already proved, so findings accumulate
-// rather than reset), until a round finishes within its budget or the list is
-// exhausted. With no --budget-expand it runs once under ctx, where the single
-// --budget or no limit already applies.
-func runEngineWithBudgets(
-	ctx context.Context,
-	cmd *cobra.Command,
-	eng *attack.Engine,
-	urls []string,
-	cfg config.Config,
-) ([]model.Finding, error) {
-	rounds, err := cfg.BudgetRounds()
-	if err != nil {
-		return nil, err
-	}
-
-	if len(rounds) == 0 {
-		return eng.Run(ctx, urls)
-	}
-
-	var findings []model.Finding
-
-	for round, budget := range rounds {
-		roundCtx := ctx
-		cancel := context.CancelFunc(func() {})
-
-		if budget > 0 {
-			roundCtx, cancel = context.WithTimeout(ctx, budget)
-		}
-
-		got, runErr := eng.Run(roundCtx, urls)
-
-		cancel()
-
-		if got != nil {
-			findings = got
-		}
-
-		// Only a round that ran out its own budget advances to the next one. A
-		// clean finish, a real error, or the parent context being cancelled
-		// (Ctrl-C, a lost session) all end the loop here.
-		if !errors.Is(runErr, context.DeadlineExceeded) || ctx.Err() != nil {
-			return findings, runErr
-		}
-
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-			"budget round %d of %d (%s) ran out, resuming with more time\n", round+1, len(rounds), budget)
-	}
-
-	_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-		"all %d budget rounds used; reporting what was proved so far\n", len(rounds))
-
-	return findings, nil
 }
 
 // resolveResume picks the checkpoint path: the operator's --resume when given,
@@ -370,6 +313,8 @@ func writeAttackOutput(
 		}
 	}
 
+	reportVerdicts(cmd, cov)
+
 	if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "%d findings\n", len(findings)); err != nil {
 		return err
 	}
@@ -389,7 +334,25 @@ func writeAttackOutput(
 		return err
 	}
 
-	return report.WriteUntested(outDir, untestedFrom(cov))
+	if err := report.WriteUntested(outDir, untestedFrom(cov)); err != nil {
+		return err
+	}
+
+	return report.WriteHosts(outDir, cov.Hosts)
+}
+
+// reportVerdicts says, host by host, whether the count of findings that
+// follows means anything.
+func reportVerdicts(cmd *cobra.Command, c attack.Coverage) {
+	if c.Sources > 0 && len(c.Hosts) == 0 {
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "verdict: untested, every url is out of scope")
+
+		return
+	}
+
+	for _, h := range c.Hosts {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "verdict: %s %s (%s)\n", h.Host, h.Verdict, report.HostSummary(h))
+	}
 }
 
 // reportDiff says what changed since a previous run into the same --out,

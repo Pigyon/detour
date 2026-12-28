@@ -244,6 +244,11 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 	return c.doWithRetry(ctx, req)
 }
 
+// Allows reports whether the scope guard lets host be contacted at all.
+func (c *Client) Allows(host string) bool {
+	return c.guard.Allows(host)
+}
+
 // acquire takes an in-flight slot, returning the function that gives it back.
 func (c *Client) acquire(ctx context.Context) (func(), error) {
 	if c.inFlight == nil {

@@ -26,7 +26,7 @@ poisoning) and CVSS is derived from that.
 ## How it works?
 
 ```
-surface -> harvest -> select -> [ attack + decode + js ] -> confirm -> report
+surface -> archives -> select -> attack -> crawl + js -> select -> attack -> confirm -> report
 ```
 
 | Stage | What it does |
@@ -44,7 +44,16 @@ surface -> harvest -> select -> [ attack + decode + js ] -> confirm -> report
 into: a blob field found by `decode` is attacked like any other parameter, and a
 sink found by `js` is confirmed in the browser.
 
-Two details matter in practice:
+Three details matter in practice:
+
+**The attack comes before the crawl.** What the archives already know, and the
+target you named, are attacked first. Only then does detour fetch the target's
+own files, crawl it, read its scripts and (with `--deep`) guess parameters, and
+attack what that added. Crawling is what gets a scanner blocked, and a host that
+blocks after the crawl costs every payload meant for it. If the crawl teaches
+the engine something the first payloads could have used, such as a host the
+validator trusts, the archived URLs are gone over again and the checkpoint skips
+what was already sent. A run that is stopped before the crawl says so.
 
 **Envelopes get two mutations.** Rewriting only the destination is the strongest
 proof, so it is tried first. When a wrapper binds the destination to a
@@ -93,6 +102,14 @@ answer is a login wall (a 401, or a redirect to a sign-in page that does not
 carry the source's own parameter) is not attacked anonymously; it is reported
 as needing a session, and `--attack-auth-walls` attacks it anyway. The run
 summary counts both, and `--out` writes them to `untested.json`.
+
+**Every host gets a verdict.** Before the count of findings, a run prints one
+line per host: `tested` (every URL attacked, every payload answered), `partly
+tested`, or `untested` (no payload was answered by the application), with the
+reason: blocked, needs a session, did not answer, or cut off by the budget. The
+same verdicts go to `hosts.json` and to the end of `REPORT.md`. Zero findings
+means clean only on a `tested` host, and only for the URLs and parameters the
+run was given.
 
 **Browser TLS impersonation.** A WAF like Akamai or Cloudflare fingerprints the
 TLS handshake, and Go's default handshake is an instant tell. `--tls-impersonate
