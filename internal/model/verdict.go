@@ -1,5 +1,7 @@
 package model
 
+import "cmp"
+
 // Verdict says how much of a host a run actually tested.
 //
 // A count of findings cannot say it. Zero findings is the same number whether
@@ -38,6 +40,10 @@ type HostCoverage struct {
 	ProbesAnswered   int `json:"probes_answered"`
 	ProbesRefused    int `json:"probes_refused"`
 	ProbesUnanswered int `json:"probes_unanswered"`
+	// ProbesNotSent were held back because the host was being left alone.
+	ProbesNotSent int `json:"probes_not_sent"`
+	// StoppedBy says why the host was left alone, empty when it was not.
+	StoppedBy string `json:"stopped_by,omitempty"`
 }
 
 // Judge derives the verdict from the counts.
@@ -47,7 +53,7 @@ func (h HostCoverage) Judge() Verdict {
 	}
 
 	allURLsAttacked := h.URLsAttacked == h.URLs
-	allProbesAnswered := h.ProbesRefused == 0 && h.ProbesUnanswered == 0
+	allProbesAnswered := h.ProbesRefused == 0 && h.ProbesUnanswered == 0 && h.ProbesNotSent == 0
 
 	if allURLsAttacked && allProbesAnswered {
 		return VerdictTested
@@ -69,6 +75,8 @@ func (h HostCoverage) Add(other HostCoverage) HostCoverage {
 	h.ProbesAnswered += other.ProbesAnswered
 	h.ProbesRefused += other.ProbesRefused
 	h.ProbesUnanswered += other.ProbesUnanswered
+	h.ProbesNotSent += other.ProbesNotSent
+	h.StoppedBy = cmp.Or(h.StoppedBy, other.StoppedBy)
 
 	return h
 }

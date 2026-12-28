@@ -28,6 +28,7 @@ const (
 	probeUnanswered probeOutcome = iota
 	probeRefused
 	probeAnswered
+	probeNotSent
 )
 
 // startCoverage resets the coverage and registers every source up front.
@@ -118,8 +119,14 @@ func (e *Engine) noteProbe(raw string, outcome probeOutcome) {
 			h.ProbesRefused++
 		case probeAnswered:
 			h.ProbesAnswered++
+		case probeNotSent:
+			h.ProbesNotSent++
 		}
 	})
+
+	if outcome == probeAnswered {
+		e.refusals.Delete(hostOf(raw))
+	}
 }
 
 // noteMiss counts a probe that came back without a destination.
@@ -159,6 +166,7 @@ func (e *Engine) hostCoverage() []model.HostCoverage {
 		host := *h
 		ended := host.URLsAttacked + host.URLsBlocked + host.URLsNeedSession + host.URLsUnanswered
 		host.URLsUnfinished = host.URLs - ended
+		host.StoppedBy = e.client.StoppedReason(hostnameOf(host.Host))
 
 		out = append(out, host)
 	}

@@ -64,7 +64,16 @@ const (
 // Callers see this exactly like any other failed request: the attack engine
 // already treats a Do error as unanswered rather than a miss, so a given-up
 // host is skipped, not recorded as clean.
-var ErrHostGivenUp = errors.New("client: host gave up after sustained pushback at the rate floor")
+var ErrHostGivenUp = fmt.Errorf("client: host gave up after sustained pushback at the rate floor: %w", ErrNotSent)
+
+// ErrNotSent is wrapped by every refusal to send a request that the target had
+// no part in: the caller learned nothing about the endpoint, not even that it
+// is silent.
+var ErrNotSent = errors.New("request not sent")
+
+// ErrPushback is wrapped by a request that only ever got an answer asking for
+// less traffic.
+var ErrPushback = errors.New("host is pushing back")
 
 // Client issues scoped, credential-safe HTTP requests and never follows redirects.
 type Client struct {
@@ -94,6 +103,8 @@ type Client struct {
 	// browserDefaults holds browser-like headers (User-Agent, Accept, etc.)
 	// applied when --tls-impersonate is active. Explicit --header values win.
 	browserDefaults http.Header
+	// maxPerHost caps how many requests one host gets. Zero means no cap.
+	maxPerHost int
 	// jar carries Set-Cookie forward across requests within a run, the way a
 	// browser does. A bot-defense WAF (Akamai, Cloudflare) hands out a cookie on
 	// the first response and challenges every later request that does not replay
@@ -164,6 +175,7 @@ func New(cfg config.Config, guard *scope.Guard) (*Client, error) {
 		rate:            limit,
 		delay:           cfg.Delay,
 		browserDefaults: browserDefs,
+		maxPerHost:      cfg.MaxRequests,
 		jar:             jar,
 	}
 
@@ -249,6 +261,23 @@ func (c *Client) Allows(host string) bool {
 	return c.guard.Allows(host)
 }
 
+// SetTransport replaces what puts requests on the wire. Everything around it,
+// from the scope guard to the pacing, stays. Call it before the first request.
+func (c *Client) SetTransport(rt http.RoundTripper) {
+	c.transport = rt
+}
+
+// StopHost sends nothing more to host for the rest of the run. The first
+// reason given is the one that is kept.
+func (c *Client) StopHost(host, reason string) {
+	c.limiterFor(host).stop(reason)
+}
+
+// StoppedReason says why host gets no more requests, or nothing if it does.
+func (c *Client) StoppedReason(host string) string {
+	return c.limiterFor(host).stoppedReason()
+}
+
 // acquire takes an in-flight slot, returning the function that gives it back.
 func (c *Client) acquire(ctx context.Context) (func(), error) {
 	if c.inFlight == nil {
@@ -270,8 +299,16 @@ func (c *Client) wait(ctx context.Context, host string) error {
 		return fmt.Errorf("%s: %w", host, ErrHostGivenUp)
 	}
 
+	if reason := limit.stoppedReason(); reason != "" {
+		return fmt.Errorf("%s: %s: %w", host, reason, ErrNotSent)
+	}
+
 	if err := limit.limiter.Wait(ctx); err != nil {
 		return fmt.Errorf("rate limiter: %w", err)
+	}
+
+	if !limit.take(c.maxPerHost) {
+		return fmt.Errorf("%s: %s: %w", host, limit.stoppedReason(), ErrNotSent)
 	}
 
 	if c.delay <= 0 {
@@ -303,6 +340,50 @@ type hostLimit struct {
 	// gives up for sustained refusal once nothing is left to slow down for.
 	floorPushbacks int
 	givenUp        bool
+	// sent counts requests against the operator's cap, and stopped says why
+	// there will be no more.
+	sent    int
+	stopped string
+}
+
+// take spends one request of the host's allowance. A retry is a request too.
+func (h *hostLimit) take(allowance int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.stopped != "" {
+		return false
+	}
+
+	if allowance > 0 && h.sent >= allowance {
+		h.stopped = fmt.Sprintf("the limit of %d requests was reached", allowance)
+
+		return false
+	}
+
+	h.sent++
+
+	return true
+}
+
+func (h *hostLimit) stop(reason string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.stopped == "" {
+		h.stopped = reason
+	}
+}
+
+func (h *hostLimit) stoppedReason() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.stopped == "" && h.givenUp {
+		return "it kept asking for less traffic"
+	}
+
+	return h.stopped
 }
 
 // slow halves the host's rate, at most once per slowCooldown, and gives up on
@@ -453,6 +534,10 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Resp
 		}
 
 		lastErr = fmt.Errorf("status %d", resp.StatusCode)
+		if isPushback(resp.StatusCode) {
+			lastErr = fmt.Errorf("%w: %w", lastErr, ErrPushback)
+		}
+
 		drainAndClose(resp.Body)
 	}
 
@@ -578,6 +663,14 @@ func terminalTransportError(err error) bool {
 	// wait: a blackholed host cost over a hundred seconds for one URL.
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
+	}
+
+	// A transport can say so itself.
+	if settled, ok := errors.AsType[interface {
+		error
+		Settled() bool
+	}](err); ok {
+		return settled.Settled()
 	}
 
 	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) ||

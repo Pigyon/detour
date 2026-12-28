@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -177,6 +178,8 @@ type baselineResult struct {
 	// source answered, but not as the application, so its payloads would
 	// only collect misses that mean nothing.
 	untested bool
+	// notSent is true when the request never left detour.
+	notSent bool
 }
 
 // baseline sends the source URL once and reports whether the endpoint answers
@@ -199,7 +202,11 @@ func (e *Engine) baseline(ctx context.Context, raw string) baselineResult {
 
 	resp, err := e.client.Do(ctx, req)
 	if err != nil {
-		return baselineResult{}
+		if errors.Is(err, client.ErrPushback) {
+			e.leaveAlone(raw, "it asked for less traffic")
+		}
+
+		return baselineResult{notSent: errors.Is(err, client.ErrNotSent)}
 	}
 
 	defer func() { _ = resp.Body.Close() }()
@@ -211,6 +218,7 @@ func (e *Engine) baseline(ctx context.Context, raw string) baselineResult {
 	if vendor, blocked := blockVendor(resp, body); blocked {
 		e.noteBlocked(raw, resp.StatusCode, vendor)
 		e.noteSource(raw, sourceBlocked)
+		e.leaveAlone(raw, "it answered with a block page ("+vendor+")")
 
 		return baselineResult{reachable: true, untested: true}
 	}
@@ -379,6 +387,12 @@ type Engine struct {
 	baselineStatus sync.Map
 	// attackAuthWalls sends payloads to login-walled sources anyway.
 	attackAuthWalls bool
+	// first is sent to every source before any source gets the rest.
+	first []payload.Payload
+	// backOff leaves a host alone once it refuses, and refusals counts how
+	// many times running each host has.
+	backOff  bool
+	refusals sync.Map
 }
 
 // SetAttackAuthWalls makes the engine attack sources that answer with a login
@@ -578,46 +592,59 @@ func related(a, b string) bool {
 
 // Run attacks every source URL and returns capability-scored findings.
 func (e *Engine) Run(ctx context.Context, sources []string) ([]model.Finding, error) {
-	var (
-		mu       sync.Mutex
-		findings = []model.Finding{}
-	)
+	found := &collector{findings: []model.Finding{}}
 
 	e.startCoverage(sources)
 
-	err := pool.Run(ctx, e.concurrency, sources, func(ctx context.Context, raw string) error {
-		slog.Debug("attacking source", "url", raw)
+	var err error
+	if len(e.first) > 0 {
+		err = e.runInRounds(ctx, sources, found)
+	} else {
+		err = pool.Run(ctx, e.concurrency, sources, func(ctx context.Context, raw string) error {
+			slog.Debug("attacking source", "url", raw)
 
-		hits, err := e.attackOne(ctx, raw)
+			hits, err := e.attackOne(ctx, raw)
+			found.add(hits)
 
-		for _, f := range hits {
-			slog.Debug("finding",
-				"technique", f.TechniqueID,
-				"mechanism", f.Mechanism,
-				"param", f.Candidate.ParamName,
-				"payload", f.Payload)
-		}
-
-		// A source keeps what it proved even when it did not finish. The
-		// alternative threw the whole source away over its last request.
-		if len(hits) > 0 {
-			mu.Lock()
-
-			findings = append(findings, hits...)
-			mu.Unlock()
-		}
-
-		return err
-	})
-
-	mu.Lock()
-	defer mu.Unlock()
+			return err
+		})
+	}
 
 	if err != nil && !stopped(err) {
 		return nil, err
 	}
 
-	return findings, err
+	return found.all(), err
+}
+
+// collector gathers findings from sources that are attacked side by side.
+type collector struct {
+	mu       sync.Mutex
+	findings []model.Finding
+}
+
+// add keeps what a source proved even when it did not finish. The alternative
+// threw the whole source away over its last request.
+func (c *collector) add(hits []model.Finding) {
+	for _, f := range hits {
+		slog.Debug("finding",
+			"technique", f.TechniqueID,
+			"mechanism", f.Mechanism,
+			"param", f.Candidate.ParamName,
+			"payload", f.Payload)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.findings = append(c.findings, hits...)
+}
+
+func (c *collector) all() []model.Finding {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.findings
 }
 
 // stopped reports whether err is the run being stopped rather than failing.
@@ -631,15 +658,40 @@ func stopped(err error) bool {
 
 func (e *Engine) attackOne(ctx context.Context, raw string) ([]model.Finding, error) {
 	if payload.HasKeyword(raw, e.keyword) {
-		hits, err := e.attackKeyword(ctx, raw)
-		if err == nil {
-			e.noteParams(raw, 1)
-			e.noteSource(raw, sourceAttacked)
-		}
-
-		return hits, err
+		return e.attackMarked(ctx, raw)
 	}
 
+	src, err := e.openSource(ctx, raw)
+	if src == nil || err != nil {
+		return nil, err
+	}
+
+	return e.attackOpen(ctx, src, e.payloads)
+}
+
+// attackMarked attacks a source at its injection mark.
+func (e *Engine) attackMarked(ctx context.Context, raw string) ([]model.Finding, error) {
+	hits, err := e.attackKeyword(ctx, raw)
+	if err == nil {
+		e.noteParams(raw, 1)
+		e.noteSource(raw, sourceAttacked)
+	}
+
+	return hits, err
+}
+
+// openSource is a source whose plain request was answered by the application.
+type openSource struct {
+	raw        string
+	parsed     *url.URL
+	redirector bool
+	// proved holds what an earlier round already found on it.
+	proved []model.Finding
+}
+
+// openSource sends the plain request and decides whether the source is worth
+// attacking. It returns nil when it is not, with the reason already counted.
+func (e *Engine) openSource(ctx context.Context, raw string) (*openSource, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("parsing source: %w", err)
@@ -662,11 +714,12 @@ func (e *Engine) attackOne(ctx context.Context, raw string) ([]model.Finding, er
 		e.noteCoverage(false, false, 0, raw)
 
 		// A run that was stopped did not learn whether the source answers.
-		if ctx.Err() == nil {
+		// Neither did one whose request was held back.
+		if ctx.Err() == nil && !base.notSent {
 			e.noteSource(raw, sourceUnanswered)
 		}
 
-		return nil, nil
+		return nil, nil //nolint:nilnil // Nothing to attack and nothing wrong.
 	}
 
 	// A block page or a login wall answered instead of the application.
@@ -676,14 +729,19 @@ func (e *Engine) attackOne(ctx context.Context, raw string) ([]model.Finding, er
 		slog.Debug("source answered with a block page or login wall, skipping its payloads", "url", raw)
 		e.noteCoverage(true, false, 0, raw)
 
-		return nil, nil
+		return nil, nil //nolint:nilnil // Nothing to attack and nothing wrong.
 	}
 
-	redirector := base.redirector
-
-	params := len(targetParamsOn(parsed.Query(), redirector))
-	e.noteCoverage(true, redirector, params, raw)
+	params := len(targetParamsOn(parsed.Query(), base.redirector))
+	e.noteCoverage(true, base.redirector, params, raw)
 	e.noteParams(raw, params)
+
+	return &openSource{raw: raw, parsed: parsed, redirector: base.redirector}, nil
+}
+
+// attackOpen sends payloads and every special probe to an open source.
+func (e *Engine) attackOpen(ctx context.Context, src *openSource, payloads []payload.Payload) ([]model.Finding, error) {
+	raw, parsed := src.raw, src.parsed
 
 	hits, err := e.attackBlobs(ctx, raw)
 	if err != nil {
@@ -699,7 +757,7 @@ func (e *Engine) attackOne(ctx context.Context, raw string) ([]model.Finding, er
 	// targeted run and the case where --concurrency appeared to do nothing.
 	// The client bounds what is actually on the wire, so fanning out here
 	// cannot exceed the operator's limit.
-	payloadHits, err := e.runPayloads(ctx, raw, parsed, redirector)
+	payloadHits, err := e.runPayloads(ctx, src, payloads)
 
 	hits = append(hits, payloadHits...)
 
@@ -711,7 +769,7 @@ func (e *Engine) attackOne(ctx context.Context, raw string) ([]model.Finding, er
 
 	// The chained class is what is left when the direct route is refused, so
 	// it runs last and only where nothing else got through.
-	hits = append(hits, e.attackChain(ctx, parsed, crackedParams(hits))...)
+	hits = append(hits, e.attackChain(ctx, parsed, crackedParams(slices.Concat(src.proved, hits)))...)
 
 	e.noteSource(raw, sourceAttacked)
 
@@ -733,9 +791,12 @@ func crackedParams(hits []model.Finding) map[string]struct{} {
 
 // runPayloads fires every payload at one source, concurrently.
 func (e *Engine) runPayloads(
-	ctx context.Context, raw string, parsed *url.URL, redirector bool,
+	ctx context.Context, src *openSource, payloads []payload.Payload,
 ) ([]model.Finding, error) {
 	var (
+		raw    = src.raw
+		parsed = src.parsed
+
 		mu   sync.Mutex
 		hits []model.Finding
 		seen = map[string]struct{}{}
@@ -767,7 +828,7 @@ func (e *Engine) runPayloads(
 		hits = append(hits, found...)
 	}
 
-	err := pool.Run(ctx, e.concurrency, e.payloads, func(ctx context.Context, p payload.Payload) error {
+	err := pool.Run(ctx, e.concurrency, payloads, func(ctx context.Context, p payload.Payload) error {
 		switch p.Mechanism {
 		case mechHeader:
 			f, ok, err := e.probeHeader(ctx, raw, p)
@@ -788,7 +849,7 @@ func (e *Engine) runPayloads(
 				collect(f)
 			}
 		default:
-			collect(e.attackParams(ctx, parsed, p, claim, redirector)...)
+			collect(e.attackParams(ctx, parsed, p, claim, src.redirector)...)
 		}
 
 		return nil
@@ -1094,7 +1155,7 @@ func (e *Engine) readDest(ctx context.Context, raw string, extra http.Header, ca
 
 	resp, err := e.client.Do(ctx, req)
 	if err != nil {
-		e.noteProbe(raw, probeUnanswered)
+		e.noteFailedProbe(raw, err)
 
 		return resolve.Pair{}, dest{}, 0, errUnanswered
 	}
@@ -1114,6 +1175,7 @@ func (e *Engine) readDest(ctx context.Context, raw string, extra http.Header, ca
 	if vendor, refused := e.refusedBy(raw, resp, body); refused {
 		e.noteBlocked(raw, resp.StatusCode, vendor)
 		e.noteProbe(raw, probeRefused)
+		e.noteRefusal(raw, vendor)
 
 		return resolve.Pair{}, dest{}, resp.StatusCode, errBlocked
 	}

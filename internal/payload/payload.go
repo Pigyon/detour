@@ -3,6 +3,7 @@
 package payload
 
 import (
+	"slices"
 	"sort"
 	"strings"
 )
@@ -118,6 +119,32 @@ func BuiltIn() []Payload {
 	copy(out, builtIn)
 
 	return out
+}
+
+// Shortlist returns one built-in payload for each way validators most often
+// fail. It is what to send first when a target will only take a few requests.
+func Shortlist() []Payload {
+	out := make([]Payload, 0, len(shortlist))
+
+	for _, p := range builtIn {
+		// A host-shaped parameter takes one payload and no other.
+		if p.Mechanism == MechHost || p.Mechanism == MechQuery && slices.Contains(shortlist, p.Template) {
+			out = append(out, p)
+		}
+	}
+
+	return out
+}
+
+var shortlist = []string{
+	"https://" + tokenCanary,
+	"//" + tokenCanary,
+	"/\\" + tokenCanary,
+	"https://" + tokenTarget + "@" + tokenCanary,
+	"https://" + tokenTarget + "." + tokenCanary,
+	"https://" + tokenCanary + "/" + tokenTarget,
+	"https:" + tokenCanary,
+	"%09//" + tokenCanary,
 }
 
 var builtIn = []Payload{

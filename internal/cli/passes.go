@@ -39,10 +39,14 @@ func (p *attackPasses) run(ctx context.Context, archived []string) (passResult, 
 		return passResult{}, err
 	}
 
-	if !first.finished || !p.canContinue(ctx) {
-		_, _ = fmt.Fprintln(p.cmd.ErrOrStderr(),
-			"crawl: skipped, the run stopped before it; anything only a crawl would find is untested")
+	if reason := p.whyNoCrawl(ctx, first); reason != "" {
+		_, _ = fmt.Fprintf(p.cmd.ErrOrStderr(),
+			"crawl: skipped, %s; anything only a crawl would find is untested\n", reason)
 		warnHarvest(p.cmd, p.found.harvested)
+
+		if len(archived) == 0 {
+			return passResult{}, errNothingToAttack
+		}
 
 		return first, nil
 	}
@@ -88,6 +92,18 @@ func (p *attackPasses) run(ctx context.Context, archived []string) (passResult, 
 	result.findings = append(result.findings, clientSide...)
 
 	return result, nil
+}
+
+// whyNoCrawl returns the reason not to crawl, or nothing when there is none.
+func (p *attackPasses) whyNoCrawl(ctx context.Context, first passResult) string {
+	switch {
+	case p.found.cfg.ViaBrowser != "":
+		return "--via-browser keeps its few requests for payloads"
+	case !first.finished, !p.canContinue(ctx):
+		return "the run stopped before it"
+	default:
+		return ""
+	}
 }
 
 // repeat attacks the archived URLs with what the crawl taught the engine. The

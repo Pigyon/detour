@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -143,10 +142,12 @@ func runPipeline(cmd *cobra.Command, target string, flags *reconFlags, headless 
 		return err
 	}
 
-	c, err := scopedClient(cfg)
+	c, release, err := targetClient(cmd.Context(), cfg)
 	if err != nil {
 		return err
 	}
+
+	defer release()
 
 	warnTargetScope(cmd, cfg, target)
 
@@ -182,8 +183,7 @@ func runPipeline(cmd *cobra.Command, target string, flags *reconFlags, headless 
 		return writeAttackOutput(cmd, passiveFindings(cmd, urls, flags), allow, flags.outDir, attack.Coverage{})
 	}
 
-	eng := attack.New(c, cfg.Destination(), flags.keyword, cfg.Concurrency, nil)
-	eng.SetAttackAuthWalls(cfg.AttackAuthWalls)
+	eng := newEngine(c, cfg, flags.keyword)
 
 	// A full pipeline run defaults to resumable rather than requiring the
 	// operator to know, before a run that might need interrupting, that they
@@ -368,10 +368,12 @@ func onTarget(urls []string, domain string) []string {
 	return out
 }
 
-// appendTarget adds the explicitly named target unless it is already there.
-// Under --vendor-only the operator asked for a narrow sweep, so the target is
-// not forced in.
-func appendTarget(urls []string, base string, vendorOnly bool) []string {
+// withTarget puts the explicitly named target first.
+//
+// First, because a host may only take so many requests. What the operator
+// typed must not lose its turn to a hundred archived URLs. Under --vendor-only
+// they asked for a narrow sweep, so the target is not forced in.
+func withTarget(urls []string, base string, vendorOnly bool) []string {
 	if vendorOnly {
 		return urls
 	}
@@ -381,11 +383,7 @@ func appendTarget(urls []string, base string, vendorOnly bool) []string {
 		return urls
 	}
 
-	if slices.Contains(urls, normalized) {
-		return urls
-	}
-
-	return append(urls, normalized)
+	return append([]string{normalized}, without(urls, []string{normalized})...)
 }
 
 func surfaceOrigins(cmd *cobra.Command, cfg config.Config, domain string, flags *reconFlags) []string {
@@ -395,6 +393,14 @@ func surfaceOrigins(cmd *cobra.Command, cfg config.Config, domain string, flags 
 
 	if flags.skipSurface {
 		slog.Debug("skipping surface stage", "reason", "--skip-surface")
+
+		return nil
+	}
+
+	// It probes every host with a client of its own, which is the traffic the
+	// browser is there to avoid.
+	if cfg.ViaBrowser != "" {
+		slog.Debug("skipping surface stage", "reason", "--via-browser")
 
 		return nil
 	}

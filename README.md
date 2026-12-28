@@ -118,6 +118,39 @@ match, so requests look like the browser they claim to be. The User-Agent is
 operator-supplied via `--user-agent` (required here, so it matches the real
 browser whose session you are using) rather than a constant that rots.
 
+**Testing through your own browser.** Some WAFs refuse anything that is not a
+real browser, and impersonating one can make it worse. `--via-browser` sends
+every request through a Chrome you have open, as a navigation in a tab of its
+own, with the session you are logged into:
+
+```bash
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/detour-chrome"
+# log in to the target in that window with a test account, then:
+detour --via-browser --scope-file scope.txt --header "X-Researcher: you" https://app.example/login?next=/
+```
+
+- One request per payload. The answer is read and the page is dropped before any
+  script runs, and a redirect is seen but never followed.
+- Slow and capped: one request a second and `--max-requests 100` per host unless
+  you say otherwise. The likeliest payloads go to every URL before any URL gets
+  the rest, so a host that runs out of requests was still tried everywhere.
+- It backs off. A block page on a plain request, or three refused payloads in a
+  row, ends that host for the run. detour does not solve challenges, change
+  address or disguise itself to get back in.
+- It attacks the archived URLs and the target you name. Subdomain probing, the
+  crawl and `--deep` are left out, and the run says so. `detour attack
+  --via-browser urls.txt` takes your own list.
+- The browser rewrites some URLs before sending them (`/../`, `\`), as it would
+  for a victim. A redirect it refuses to parse is counted as unanswered.
+- On Ubuntu the command is `chromium`, and the profile folder must not be hidden:
+  the snap cannot write to one.
+- The debugging port gives full control of that browser to any program on your
+  machine, so use a separate profile, and close the window when you
+  are done. detour only connects to a local address.
+
+Being blocked is the site's decision. Check that the program allows automated
+testing, and ask it to allow your traffic if you need a full scan.
+
 **Runs that do not get cut.** By default a run has no time limit. `--budget`
 caps it and still reports everything proved so far when it expires;
 `--budget-expand 30m,1h,2h` resumes under the next budget each time a round is
@@ -175,6 +208,8 @@ Global, available on every command:
 | `--concurrency` | `10` | Max concurrent in-flight requests |
 | `--delay` | | Additional delay between per-host requests |
 | `--timeout` | `10s` | Per-request timeout |
+| `--max-requests` | `0` | Stop sending to a host after this many requests, likeliest payloads first. `0` means no limit |
+| `--via-browser` | | Send every request through an open Chrome (`http://127.0.0.1:9222` when no address is given). Sets `--rate 1` and `--max-requests 100` unless you set them |
 | `--budget` | `0` | Stop the whole run after this long and report what was proved so far. `0` means unlimited |
 | `--budget-expand` | | Comma-separated budgets (for example `30m,1h,2h`): resume under the next each time a run is cut, until it finishes within one. Takes precedence over `--budget` |
 | `--out` | | Write results to this directory |

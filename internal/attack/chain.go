@@ -2,12 +2,14 @@ package attack
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/nedlir/detour/internal/client"
 	"github.com/nedlir/detour/internal/decode"
 	"github.com/nedlir/detour/internal/model"
 	"github.com/nedlir/detour/internal/payload"
@@ -144,6 +146,10 @@ func (e *Engine) nextLocation(ctx context.Context, raw string) (string, bool) {
 
 	resp, err := e.client.Do(ctx, req)
 	if err != nil {
+		if errors.Is(err, client.ErrNotSent) {
+			e.noteProbe(raw, probeNotSent)
+		}
+
 		return "", false
 	}
 

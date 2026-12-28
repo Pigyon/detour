@@ -66,6 +66,11 @@ func NewRoot() *cobra.Command {
 			}
 
 			setupLogger(cfg.LogLevel, cmd.ErrOrStderr())
+
+			if err := applyBrowserMode(cmd, v, &cfg); err != nil {
+				return err
+			}
+
 			ctx := config.WithConfig(cmd.Context(), cfg)
 
 			// A budget expiring is handed to the run exactly like Ctrl-C: the
@@ -98,6 +103,7 @@ func NewRoot() *cobra.Command {
 
 	registerPersistentFlags(root)
 	pipeline.register(root)
+	registerBrowserFlag(root)
 	root.Flags().BoolVar(&pipelineHeadless, "headless", false, "prove candidates in a headless browser (needs Chrome)")
 	root.AddCommand(newVersionCmd())
 	root.AddCommand(newScopeCmd())
@@ -137,6 +143,8 @@ func registerPersistentFlags(root *cobra.Command) {
 		"User-Agent sent on every request; required with --tls-impersonate so it matches the impersonated browser")
 	fs.Float64("rate", 5, "per-host requests per second")
 	fs.Int("concurrency", 10, "max concurrent in-flight requests")
+	fs.Int("max-requests", 0,
+		"stop sending to a host after this many requests, likeliest payloads first (0 means no limit)")
 	fs.Duration("delay", 0, "additional delay between per-host requests")
 	fs.Duration("timeout", 10*time.Second, "per-request timeout")
 	fs.Duration("budget", 0,

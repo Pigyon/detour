@@ -14,7 +14,6 @@ import (
 	"github.com/nedlir/detour/internal/adapter"
 	"github.com/nedlir/detour/internal/attack"
 	"github.com/nedlir/detour/internal/checkpoint"
-	"github.com/nedlir/detour/internal/client"
 	"github.com/nedlir/detour/internal/config"
 	"github.com/nedlir/detour/internal/model"
 	"github.com/nedlir/detour/internal/payload"
@@ -47,6 +46,7 @@ func newAttackCmd() *cobra.Command {
 		},
 	}
 
+	registerBrowserFlag(cmd)
 	cmd.Flags().StringVar(&keyword, "keyword", payload.DefaultKeyword, "injection mark replaced by each payload")
 	cmd.Flags().StringVar(&filter, "filter", "", "comma-separated mechanisms to report ("+strings.Join(payload.Mechanisms(), ",")+")")
 	cmd.Flags().StringVar(&outDir, "out", "", "write REPORT.md, a per-finding report, and the machine formats to this directory")
@@ -92,15 +92,12 @@ func runAttack(cmd *cobra.Command, source string, opts attackOptions) error {
 		return err
 	}
 
-	guard, err := guardFromConfig(cfg)
+	c, release, err := targetClient(cmd.Context(), cfg)
 	if err != nil {
 		return err
 	}
 
-	c, err := client.New(cfg, guard)
-	if err != nil {
-		return err
-	}
+	defer release()
 
 	if err := c.VerifyAuth(cmd.Context()); err != nil {
 		return err
@@ -131,8 +128,7 @@ func runAttack(cmd *cobra.Command, source string, opts attackOptions) error {
 		urls = append(urls, deepDiscover(ctx, c, urls, nil)...)
 	}
 
-	eng := attack.New(c, cfg.Destination(), opts.keyword, cfg.Concurrency, nil)
-	eng.SetAttackAuthWalls(cfg.AttackAuthWalls)
+	eng := newEngine(c, cfg, opts.keyword)
 
 	// A redirector that only accepts its own host is completed by another
 	// redirector on that host, and selection has already found which
