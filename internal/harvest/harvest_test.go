@@ -161,6 +161,26 @@ func TestPassiveIssuesZeroTargetRequests(t *testing.T) {
 	assert.NotEmpty(t, result.URLs, "archives still produce results")
 }
 
+// TestArchivesLeavesTheTargetAlone is what lets a run attack before it crawls:
+// the archive half must not touch the target even in an active run.
+func TestArchivesLeavesTheTargetAlone(t *testing.T) {
+	t.Parallel()
+
+	crawler := &countingCrawler{}
+	h := harvest.New(&directDoer{}, harvest.Options{
+		Providers: []harvest.Provider{&recordedProvider{name: sourceWayback, urls: []string{urlOne}}},
+		Crawler:   crawler,
+	})
+
+	assert.Equal(t, []string{urlOne}, h.Archives(context.Background(), "a.lab").URLs)
+	assert.Zero(t, crawler.calls.Load())
+
+	found := h.Target(context.Background(), freebieServer(t).URL)
+	assert.Equal(t, int64(1), crawler.calls.Load())
+	assert.NotContains(t, found.URLs, urlOne)
+	assert.Contains(t, found.Sources, "crawl")
+}
+
 type countingCrawler struct{ calls atomic.Int64 }
 
 func (c *countingCrawler) Crawl(context.Context, string) ([]string, error) {

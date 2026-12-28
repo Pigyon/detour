@@ -151,29 +151,96 @@ func (e *Engine) noteRecovered(source, probed string, hit bool) {
 	e.noteProbe(probed, probeAnswered)
 }
 
-// hostCoverage judges every host, the least tested first, because those are
-// the ones that need another look. The caller holds coverageMu.
+// hostCoverage snapshots the per-host tallies. The caller holds coverageMu.
 func (e *Engine) hostCoverage() []model.HostCoverage {
-	rank := map[model.Verdict]int{
-		model.VerdictUntested:     0,
-		model.VerdictPartlyTested: 1,
-		model.VerdictTested:       2,
-	}
-
 	out := make([]model.HostCoverage, 0, len(e.hosts))
 
 	for _, h := range e.hosts {
 		host := *h
 		ended := host.URLsAttacked + host.URLsBlocked + host.URLsNeedSession + host.URLsUnanswered
 		host.URLsUnfinished = host.URLs - ended
-		host.Verdict = host.Judge()
 
 		out = append(out, host)
 	}
 
-	slices.SortFunc(out, func(a, b model.HostCoverage) int {
+	return sortHosts(out)
+}
+
+// sortHosts judges every host and orders them, the least tested first, because
+// those are the ones that need another look.
+func sortHosts(hosts []model.HostCoverage) []model.HostCoverage {
+	rank := map[model.Verdict]int{
+		model.VerdictUntested:     0,
+		model.VerdictPartlyTested: 1,
+		model.VerdictTested:       2,
+	}
+
+	for i := range hosts {
+		hosts[i].Verdict = hosts[i].Judge()
+	}
+
+	slices.SortFunc(hosts, func(a, b model.HostCoverage) int {
 		return cmp.Or(cmp.Compare(rank[a.Verdict], rank[b.Verdict]), cmp.Compare(a.Host, b.Host))
 	})
 
+	return hosts
+}
+
+// Merge combines the coverage of two runs over different sources.
+func (c Coverage) Merge(other Coverage) Coverage {
+	out := Coverage{
+		Sources:         c.Sources + other.Sources,
+		Reachable:       c.Reachable + other.Reachable,
+		Redirectors:     c.Redirectors + other.Redirectors,
+		Params:          c.Params + other.Params,
+		RedirectorURLs:  slices.Concat(c.RedirectorURLs, other.RedirectorURLs),
+		Blocked:         c.Blocked + other.Blocked,
+		BlockedProbes:   slices.Concat(c.BlockedProbes, other.BlockedProbes),
+		AuthWalls:       slices.Concat(c.AuthWalls, other.AuthWalls),
+		OpaqueEnvelopes: slices.Concat(c.OpaqueEnvelopes, other.OpaqueEnvelopes),
+	}
+
+	for _, tally := range []map[string]int{c.BlockedBy, other.BlockedBy} {
+		for vendor, count := range tally {
+			if out.BlockedBy == nil {
+				out.BlockedBy = map[string]int{}
+			}
+
+			out.BlockedBy[vendor] += count
+		}
+	}
+
+	index := map[string]int{}
+
+	for _, h := range slices.Concat(c.Hosts, other.Hosts) {
+		i, ok := index[h.Host]
+		if !ok {
+			index[h.Host] = len(out.Hosts)
+			out.Hosts = append(out.Hosts, h)
+
+			continue
+		}
+
+		out.Hosts[i] = out.Hosts[i].Add(h)
+	}
+
+	out.Hosts = sortHosts(out.Hosts)
+
 	return out
+}
+
+// Unfinished returns the coverage with every attacked URL marked as still
+// having payloads to send, for a run that learned of more and had no time left
+// to send them. What was answered still counts.
+func (c Coverage) Unfinished() Coverage {
+	hosts := slices.Clone(c.Hosts)
+
+	for i := range hosts {
+		hosts[i].URLsUnfinished += hosts[i].URLsAttacked
+		hosts[i].URLsAttacked = 0
+	}
+
+	c.Hosts = sortHosts(hosts)
+
+	return c
 }

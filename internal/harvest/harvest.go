@@ -96,12 +96,26 @@ func New(client Doer, opts Options) *Harvester {
 	}
 }
 
-// Run collects URLs for domain.
+// Run collects URLs for domain from every source.
+func (h *Harvester) Run(ctx context.Context, domain, base string) Result {
+	return h.Archives(ctx, domain).Merge(h.Target(ctx, base))
+}
+
+// Merge returns r followed by everything other found.
+func (r Result) Merge(other Result) Result {
+	return Result{
+		URLs:    append(append([]string{}, r.URLs...), other.URLs...),
+		Sources: append(append([]string{}, r.Sources...), other.Sources...),
+		Errors:  append(append([]string{}, r.Errors...), other.Errors...),
+	}
+}
+
+// Archives collects URLs without sending the target a single request.
 //
 // Archives run concurrently with each other but serially within a provider,
 // each at its own pace. Common Crawl in particular punishes bursty traffic,
 // so its own rate governs it regardless of how fast the others go.
-func (h *Harvester) Run(ctx context.Context, domain, base string) Result {
+func (h *Harvester) Archives(ctx context.Context, domain string) Result {
 	result := Result{URLs: []string{}, Sources: []string{}, Errors: []string{}}
 
 	var (
@@ -133,12 +147,6 @@ func (h *Harvester) Run(ctx context.Context, domain, base string) Result {
 
 	wg.Wait()
 
-	if h.passive {
-		return result
-	}
-
-	h.active(ctx, base, &result)
-
 	return result
 }
 
@@ -160,11 +168,13 @@ func (h *Harvester) fromProvider(ctx context.Context, p Provider, domain string)
 	return p.Fetch(fetchCtx, domain)
 }
 
-// active is everything that touches the target itself, skipped under
-// --passive.
-func (h *Harvester) active(ctx context.Context, base string, result *Result) {
-	if base == "" {
-		return
+// Target collects what only the target itself can tell: the files it publishes
+// and a crawl. It finds nothing under --passive, which forbids touching it.
+func (h *Harvester) Target(ctx context.Context, base string) Result {
+	result := Result{URLs: []string{}, Sources: []string{}, Errors: []string{}}
+
+	if h.passive || base == "" {
+		return result
 	}
 
 	freebieCtx, cancelFreebies := context.WithTimeout(ctx, h.sourceTimeout)
@@ -182,7 +192,7 @@ func (h *Harvester) active(ctx context.Context, base string, result *Result) {
 	}
 
 	if h.crawler == nil {
-		return
+		return result
 	}
 
 	crawlCtx, cancelCrawl := context.WithTimeout(ctx, h.crawlTimeout)
@@ -192,9 +202,11 @@ func (h *Harvester) active(ctx context.Context, base string, result *Result) {
 	if err != nil {
 		result.Errors = append(result.Errors, "crawl: "+err.Error())
 
-		return
+		return result
 	}
 
 	result.URLs = append(result.URLs, crawled...)
 	result.Sources = append(result.Sources, "crawl")
+
+	return result
 }

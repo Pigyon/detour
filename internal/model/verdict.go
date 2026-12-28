@@ -55,3 +55,20 @@ func (h HostCoverage) Judge() Verdict {
 
 	return VerdictPartlyTested
 }
+
+// Add returns the combined counts of two runs over different URLs of the same
+// host. The verdict has to be judged again.
+func (h HostCoverage) Add(other HostCoverage) HostCoverage {
+	h.URLs += other.URLs
+	h.URLsAttacked += other.URLsAttacked
+	h.URLsBlocked += other.URLsBlocked
+	h.URLsNeedSession += other.URLsNeedSession
+	h.URLsUnanswered += other.URLsUnanswered
+	h.URLsUnfinished += other.URLsUnfinished
+	h.Params += other.Params
+	h.ProbesAnswered += other.ProbesAnswered
+	h.ProbesRefused += other.ProbesRefused
+	h.ProbesUnanswered += other.ProbesUnanswered
+
+	return h
+}

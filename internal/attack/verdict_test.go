@@ -19,6 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const vendorAkamai = "akamai"
+
 // akamaiBlock answers the way Akamai's edge does, character references included.
 func akamaiBlock(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html")
@@ -339,4 +341,48 @@ func TestHostVerdictMergesDefaultPorts(t *testing.T) {
 	}
 
 	assert.Equal(t, map[string]int{"app.test": 3, "app.test:8080": 1, parsed.Host: 1}, urls)
+}
+
+// TestCoverageMerge combines two passes over different urls: a host in both is
+// one host, and its verdict is judged on the total.
+func TestCoverageMerge(t *testing.T) {
+	t.Parallel()
+
+	first := attack.Coverage{
+		Sources: 2, Reachable: 2, Params: 1, Blocked: 1, BlockedBy: map[string]int{vendorAkamai: 1},
+		Hosts: []model.HostCoverage{
+			{Host: "a.test", Verdict: model.VerdictTested, URLs: 1, URLsAttacked: 1, ProbesAnswered: 5},
+			{Host: "b.test", Verdict: model.VerdictTested, URLs: 1, URLsAttacked: 1, ProbesAnswered: 5},
+		},
+	}
+	second := attack.Coverage{
+		Sources: 1, Blocked: 2, BlockedBy: map[string]int{vendorAkamai: 1, "f5": 1},
+		Hosts: []model.HostCoverage{{Host: "b.test", Verdict: model.VerdictUntested, URLs: 1, URLsBlocked: 1}},
+	}
+
+	got := first.Merge(second)
+
+	assert.Equal(t, 3, got.Sources)
+	assert.Equal(t, 3, got.Blocked)
+	assert.Equal(t, map[string]int{vendorAkamai: 2, "f5": 1}, got.BlockedBy)
+	assert.Equal(t, map[string]int{vendorAkamai: 1}, first.BlockedBy, "the inputs are left alone")
+	require.Len(t, got.Hosts, 2)
+	assert.Equal(t, "b.test", got.Hosts[0].Host)
+	assert.Equal(t, model.VerdictPartlyTested, got.Hosts[0].Verdict)
+	assert.Equal(t, 2, got.Hosts[0].URLs)
+	assert.Equal(t, model.VerdictTested, got.Hosts[1].Verdict)
+}
+
+func TestCoverageUnfinished(t *testing.T) {
+	t.Parallel()
+
+	cov := attack.Coverage{Hosts: []model.HostCoverage{
+		{Host: "a.test", Verdict: model.VerdictTested, URLs: 2, URLsAttacked: 2, ProbesAnswered: 5},
+	}}
+
+	got := cov.Unfinished()
+
+	assert.Equal(t, model.VerdictPartlyTested, got.Hosts[0].Verdict)
+	assert.Equal(t, 2, got.Hosts[0].URLsUnfinished)
+	assert.Equal(t, model.VerdictTested, cov.Hosts[0].Verdict, "the input is left alone")
 }

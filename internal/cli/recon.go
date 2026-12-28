@@ -104,7 +104,8 @@ func runHarvest(cmd *cobra.Command, target string, flags *reconFlags) error {
 		return err
 	}
 
-	result := harvestFor(cmd.Context(), cfg, c, target, flags)
+	domain, base := splitTarget(target)
+	result := newHarvester(cfg, c, flags).Run(cmd.Context(), domain, base)
 
 	warnHarvest(cmd, result)
 
@@ -149,17 +150,8 @@ func warnHarvest(cmd *cobra.Command, result harvest.Result) {
 		"harvest: NO SURFACE: no urls discovered for this target; results below are untested, not clean")
 }
 
-// harvestFor runs the harvest stage for a target, which may be a bare domain
-// or a full URL.
-func harvestFor(
-	ctx context.Context,
-	cfg config.Config,
-	c *client.Client,
-	target string,
-	flags *reconFlags,
-) harvest.Result {
-	domain, base := splitTarget(target)
-
+// newHarvester builds the harvest stage from the operator's flags.
+func newHarvester(cfg config.Config, c *client.Client, flags *reconFlags) *harvest.Harvester {
 	opts := harvest.Options{Passive: flags.passive}
 
 	if archives, err := archiveClient(cfg); err == nil {
@@ -174,7 +166,7 @@ func harvestFor(
 		})
 	}
 
-	return harvest.New(c, opts).Run(ctx, domain, base)
+	return harvest.New(c, opts)
 }
 
 // archiveClient builds a client that may reach the public archives and
