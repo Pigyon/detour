@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -587,4 +588,64 @@ func TestRealSustainedCollapseEndsInGiveUp(t *testing.T) {
 	require.ErrorIs(t, doErr, client.ErrHostGivenUp)
 	assert.Less(t, elapsed, time.Second,
 		"a given-up host must fail immediately, not after another floor-rate wait")
+}
+
+// TestMaxRequestsCountsRetries holds a host to its allowance. A retry is a
+// request like any other, and other hosts have an allowance of their own.
+func TestMaxRequestsCountsRetries(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := client.New(config.Config{Rate: 1000, Timeout: 5 * time.Second, MaxRequests: 2}, scope.New("canary.invalid"))
+	require.NoError(t, err)
+
+	do := func(target string) error {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
+		require.NoError(t, err)
+
+		resp, err := c.Do(context.Background(), req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+
+		return err
+	}
+
+	require.ErrorIs(t, do(srv.URL), client.ErrNotSent)
+	assert.Equal(t, int64(2), hits.Load())
+	assert.Equal(t, "the limit of 2 requests was reached", c.StoppedReason("127.0.0.1"))
+
+	require.NotErrorIs(t, do(strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)+"/x"), context.Canceled)
+	assert.Equal(t, int64(4), hits.Load())
+}
+
+func TestStopHost(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	t.Cleanup(srv.Close)
+
+	c, err := client.New(config.Config{Rate: 1000}, scope.New("canary.invalid"))
+	require.NoError(t, err)
+
+	c.StopHost("127.0.0.1", "first")
+	c.StopHost("127.0.0.1", "second")
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+
+	_, err = c.Do(context.Background(), req) //nolint:bodyclose // There is no response.
+	require.ErrorIs(t, err, client.ErrNotSent)
+	assert.Zero(t, hits.Load())
+	assert.Equal(t, "first", c.StoppedReason("127.0.0.1"))
+	assert.Empty(t, c.StoppedReason("localhost"))
 }

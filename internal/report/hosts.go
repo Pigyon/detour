@@ -33,12 +33,17 @@ func HostSummary(h model.HostCoverage) string {
 		{h.URLsUnfinished, "urls not finished"},
 		{h.ProbesRefused, "probes refused"},
 		{h.ProbesUnanswered, "probes unanswered"},
+		{h.ProbesNotSent, "probes not sent"},
 	}
 
 	for _, gap := range gaps {
 		if gap.count > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", gap.count, gap.label))
 		}
+	}
+
+	if h.StoppedBy != "" {
+		parts = append(parts, "stopped because "+h.StoppedBy)
 	}
 
 	return strings.Join(parts, ", ")

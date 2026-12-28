@@ -108,3 +108,15 @@ func FuzzExpand(f *testing.F) {
 		_ = payload.Expand(payload.Payload{Template: tmpl}, canary, target, "")
 	})
 }
+
+// TestShortlistIsPartOfTheBuiltIns matters because the rest is sent as
+// everything that is not on the list: a template that drifted apart from its
+// built-in would drop out of both.
+func TestShortlistIsPartOfTheBuiltIns(t *testing.T) {
+	t.Parallel()
+
+	short := payload.Shortlist()
+
+	assert.Len(t, short, 9)
+	assert.Subset(t, payload.BuiltIn(), short)
+}

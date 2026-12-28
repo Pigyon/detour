@@ -98,6 +98,12 @@ type Config struct {
 	// payloads behind a wall only collect misses that mean nothing, so such
 	// sources are reported as needing a session instead.
 	AttackAuthWalls bool `mapstructure:"attack-auth-walls"`
+	// MaxRequests caps how many requests each host gets over the whole run.
+	// Zero means no cap.
+	MaxRequests int `mapstructure:"max-requests"`
+	// ViaBrowser is the debugging endpoint of an open Chrome to send requests
+	// through. Empty means detour sends them itself.
+	ViaBrowser string `mapstructure:"via-browser"`
 }
 
 // NewViper returns an isolated viper with defaults, env prefix, and key replacer.

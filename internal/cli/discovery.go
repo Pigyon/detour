@@ -117,5 +117,5 @@ func (d *discovery) choose() ([]string, []corpus.Entry) {
 	// A target named on the command line is always attacked, even when
 	// selection would not have picked it. The operator asked for it by name,
 	// and selection exists to rank a harvest, not to overrule a request.
-	return appendTarget(urls, d.base, d.flags.vendorOnly), selected
+	return withTarget(urls, d.base, d.flags.vendorOnly), selected
 }
